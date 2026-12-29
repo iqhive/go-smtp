@@ -89,7 +89,14 @@ type Server struct {
 	locker    sync.Mutex
 	listeners []net.Listener
 	conns     map[*Conn]struct{}
+
+	// chunkBuffers has buffers of chunkBufferSize to copy BDAT chunks with.
+	chunkBuffers sync.Pool
 }
+
+// chunkBufferSize is that of io.Copy. Large messages take up to three times as
+// long if they are read 4 KiB at a time.
+const chunkBufferSize = 32 << 10
 
 // New creates a new SMTP server.
 func NewServer(be Backend) *Server {
@@ -101,6 +108,9 @@ func NewServer(be Backend) *Server {
 		done:     make(chan struct{}, 1),
 		ErrorLog: log.New(os.Stderr, "smtp/server ", log.LstdFlags),
 		conns:    make(map[*Conn]struct{}),
+		chunkBuffers: sync.Pool{
+			New: func() interface{} { return new([chunkBufferSize]byte) },
+		},
 	}
 }
 

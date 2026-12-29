@@ -1486,6 +1486,143 @@ func TestServer_Chunking_Binarymime(t *testing.T) {
 	}
 }
 
+// numberedLines returns n bytes of text in which no two lines are the same.
+func numberedLines(prefix string, n int) string {
+	var sb strings.Builder
+	for i := 0; sb.Len() < n; i++ {
+		fmt.Fprintf(&sb, "%s line %d\r\n", prefix, i)
+	}
+	return sb.String()[:n]
+}
+
+func TestServer_Chunking_chunkSizes(t *testing.T) {
+	be, s, c, scanner := testServerAuthenticated(t)
+	defer s.Close()
+	defer c.Close()
+
+	// Sizes around those of the buffers that a chunk passes through.
+	for _, size := range []int{1, 511, 512, 513, 4095, 4096, 4097, 32<<10 - 1, 32 << 10, 32<<10 + 1, 100 << 10} {
+		first, last := numberedLines("first", size), numberedLines("last", size)
+		fmt.Fprintf(c, "MAIL FROM:<root@nsa.gov>\r\nRCPT TO:<root@gchq.gov.uk>\r\n"+
+			"BDAT %d\r\n%sBDAT %d LAST\r\n%sNOOP\r\n", size, first, size, last)
+		for _, cmd := range []string{"MAIL", "RCPT", "BDAT", "BDAT LAST", "NOOP"} {
+			if res := readReply(t, scanner); !strings.HasPrefix(res, "250 ") {
+				t.Fatalf("%d bytes: %s: got %q", size, cmd, res)
+			}
+		}
+		if len(be.messages) == 0 {
+			t.Fatalf("%d bytes: no message", size)
+		}
+		if got := string(be.messages[len(be.messages)-1].Data); got != first+last {
+			t.Errorf("%d bytes: the message is not what was sent", size)
+		}
+	}
+}
+
+func TestServer_Chunking_earlyErrorDuringLargeChunk(t *testing.T) {
+	be, s, c, scanner := testServerAuthenticated(t)
+	defer s.Close()
+	defer c.Close()
+
+	be.dataErr = &smtp.SMTPError{Code: 555, EnhancedCode: smtp.EnhancedCode{5, 0, 0}, Message: "I failed"}
+	be.dataErrOffset = 5000
+
+	const size = 100 << 10
+	fmt.Fprintf(c, "MAIL FROM:<root@nsa.gov>\r\nRCPT TO:<root@gchq.gov.uk>\r\nBDAT %d\r\n%sNOOP\r\n",
+		size, numberedLines("body", size))
+	for _, want := range []string{"250 ", "250 ", "555 5.0.0 I failed", "250 2.0.0 I have successfully done nothing"} {
+		if res := readReply(t, scanner); !strings.HasPrefix(res, want) {
+			t.Fatalf("got %q, want %q", res, want)
+		}
+	}
+}
+
+// senderBackend refuses a message that has a line of another sender in it.
+type senderBackend struct{}
+
+func (senderBackend) NewSession(*smtp.Conn) (smtp.Session, error) { return &senderSession{}, nil }
+
+type senderSession struct{ from string }
+
+func (*senderSession) Reset()                                   {}
+func (*senderSession) Logout() error                            { return nil }
+func (*senderSession) Rcpt(_ string, _ *smtp.RcptOptions) error { return nil }
+
+func (s *senderSession) Mail(from string, _ *smtp.MailOptions) error {
+	s.from = from
+	return nil
+}
+
+func (s *senderSession) Data(r io.Reader) error {
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	if string(b) != numberedLines(s.from, len(b)) {
+		return errors.New("this is not the message of " + s.from)
+	}
+	return nil
+}
+
+func TestServer_Chunking_concurrent(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := smtp.NewServer(senderBackend{})
+	go s.Serve(l)
+	defer s.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(sender string) {
+			defer wg.Done()
+			c, err := net.Dial("tcp", l.Addr().String())
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer c.Close()
+			scanner := bufio.NewScanner(c)
+			scanner.Scan()
+			io.WriteString(c, "HELO localhost\r\n")
+			scanner.Scan()
+
+			for size := 1000; size < 200000; size = size*3 + 1 {
+				fmt.Fprintf(c, "MAIL FROM:<%s>\r\nRCPT TO:<root@gchq.gov.uk>\r\nBDAT %d LAST\r\n%s",
+					sender, size, numberedLines(sender, size))
+				for _, cmd := range []string{"MAIL", "RCPT", "BDAT"} {
+					if !scanner.Scan() || !strings.HasPrefix(scanner.Text(), "250 ") {
+						t.Errorf("%s, %d bytes: %s: got %q, %v", sender, size, cmd, scanner.Text(), scanner.Err())
+						return
+					}
+				}
+			}
+		}(fmt.Sprintf("sender%d@example.org", i))
+	}
+	wg.Wait()
+}
+
+func TestServer_longReply(t *testing.T) {
+	be, s, c, scanner, _ := testServerEhlo(t)
+	defer s.Close()
+	defer c.Close()
+
+	// Lines longer than any buffer for replies.
+	first, second := numberedLines("a", 5000), numberedLines("b", 5000)
+	first, second = strings.ReplaceAll(first, "\r\n", " "), strings.ReplaceAll(second, "\r\n", " ")
+	be.userErr = &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 1, 2}, Message: first + "\n" + second}
+
+	io.WriteString(c, "MAIL FROM:<root@nsa.gov>\r\n")
+	if got, want := readReply(t, scanner), "550-"+first; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if got, want := readReply(t, scanner), "550 5.1.2 "+second; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
 func TestServer_TooLongCommand(t *testing.T) {
 	_, s, c, scanner := testServerAuthenticated(t)
 	defer s.Close()

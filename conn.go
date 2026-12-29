@@ -1093,8 +1093,13 @@ func (c *Conn) handleBdat(arg string) {
 
 	chunk := io.LimitReader(c.text.R, int64(size))
 	buf := c.server.chunkBuffers.Get().(*[chunkBufferSize]byte)
-	_, err = io.CopyBuffer(c.bdatPipe, chunk, buf[:])
+	n, err := io.CopyBuffer(c.bdatPipe, chunk, buf[:])
 	c.server.chunkBuffers.Put(buf)
+	if err == nil && n < int64(size) {
+		// The connection ended in the middle of the chunk, which is no error to
+		// io.Copy. The backend must not get this as the whole message.
+		err = io.ErrUnexpectedEOF
+	}
 	if err != nil {
 		// Backend might return an error early using CloseWithError without consuming
 		// the whole chunk.

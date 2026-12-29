@@ -1283,6 +1283,42 @@ func TestServer_Chunking_ClosedInTheMiddle(t *testing.T) {
 	}
 }
 
+func TestServer_Chunking_ClosedInTheMiddleOfLast(t *testing.T) {
+	be, s, c, scanner := testServerAuthenticated(t)
+	defer s.Close()
+	defer c.Close()
+	be.dataErrors = make(chan error, 10)
+
+	io.WriteString(c, "MAIL FROM:<root@nsa.gov>\r\n")
+	scanner.Scan()
+	if !strings.HasPrefix(scanner.Text(), "250 ") {
+		t.Fatal("Invalid MAIL response:", scanner.Text())
+	}
+
+	io.WriteString(c, "RCPT TO:<root@gchq.gov.uk>\r\n")
+	scanner.Scan()
+	if !strings.HasPrefix(scanner.Text(), "250 ") {
+		t.Fatal("Invalid RCPT response:", scanner.Text())
+	}
+
+	io.WriteString(c, "BDAT 8 LAST\r\n")
+	io.WriteString(c, "Hey <")
+
+	// Bye! But the reply can still be read.
+	c.(*net.TCPConn).CloseWrite()
+
+	scanner.Scan()
+	if !strings.HasPrefix(scanner.Text(), "554 ") {
+		t.Error("Invalid response to a part of a message:", scanner.Text())
+	}
+	if err := <-be.dataErrors; err != smtp.ErrDataReset {
+		t.Error("Backend received a different error:", err)
+	}
+	if len(be.messages) != 0 || len(be.anonmsgs) != 0 {
+		t.Error("Invalid number of sent messages:", len(be.messages), len(be.anonmsgs))
+	}
+}
+
 func TestServer_Chunking_EarlyError(t *testing.T) {
 	be, s, c, scanner := testServerAuthenticated(t)
 	defer s.Close()

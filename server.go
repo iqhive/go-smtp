@@ -31,9 +31,10 @@ type Server struct {
 	// Enable LMTP mode, as defined in RFC 2033.
 	LMTP bool
 
-	Domain            string
-	MaxRecipients     int
-	MaxMessageBytes   int64
+	Domain          string
+	MaxRecipients   int
+	MaxMessageBytes int64
+	// MaxLineLength limits commands. The lines of a message may be longer.
 	MaxLineLength     int
 	AllowInsecureAuth bool
 	Debug             io.Writer

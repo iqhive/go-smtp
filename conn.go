@@ -1,6 +1,7 @@
 package smtp
 
 import (
+	"bytes"
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
@@ -35,11 +36,11 @@ type Conn struct {
 	locker     sync.Mutex
 	binarymime bool
 
-	lineLimitReader *lineLimitReader
-	bdatPipe        *io.PipeWriter
-	bdatStatus      *statusCollector // used for BDAT on LMTP
-	dataResult      chan error
-	bytesReceived   int64 // counts total size of chunks when BDAT is used
+	lineErr       error // set once a command was too long
+	bdatPipe      *io.PipeWriter
+	bdatStatus    *statusCollector // used for BDAT on LMTP
+	dataResult    chan error
+	bytesReceived int64 // counts total size of chunks when BDAT is used
 
 	fromReceived bool
 	recipients   []string
@@ -57,16 +58,12 @@ func newConn(c net.Conn, s *Server) *Conn {
 }
 
 func (c *Conn) init() {
-	c.lineLimitReader = &lineLimitReader{
-		R:         c.conn,
-		LineLimit: c.server.MaxLineLength,
-	}
 	rwc := struct {
 		io.Reader
 		io.Writer
 		io.Closer
 	}{
-		Reader: c.lineLimitReader,
+		Reader: c.conn,
 		Writer: c.conn,
 		Closer: c.conn,
 	}
@@ -1076,8 +1073,6 @@ func (c *Conn) handleBdat(arg string) {
 		}()
 	}
 
-	c.lineLimitReader.LineLimit = 0
-
 	chunk := io.LimitReader(c.text.R, int64(size))
 	_, err = io.Copy(c.bdatPipe, chunk)
 	if err != nil {
@@ -1092,15 +1087,12 @@ func (c *Conn) handleBdat(arg string) {
 		}
 
 		c.reset()
-		c.lineLimitReader.LineLimit = c.server.MaxLineLength
 		return
 	}
 
 	c.bytesReceived += int64(size)
 
 	if last {
-		c.lineLimitReader.LineLimit = c.server.MaxLineLength
-
 		c.bdatPipe.Close()
 
 		err := <-c.dataResult
@@ -1333,7 +1325,37 @@ func (c *Conn) readLine() (string, error) {
 		}
 	}
 
-	return c.text.ReadLine()
+	return c.readCommandLine()
+}
+
+// readCommandLine reads a line of at most MaxLineLength bytes, its end
+// included. The limit is applied here and not to all input, because the lines
+// of a message are bounded by MaxMessageBytes only.
+func (c *Conn) readCommandLine() (string, error) {
+	if c.lineErr != nil {
+		return "", c.lineErr
+	}
+	r := c.text.R
+	var line []byte
+	for !bytes.HasSuffix(line, []byte("\n")) {
+		// Wait for one byte and take what has come with it, so that a line that
+		// is too long is refused even if its end never comes.
+		if _, err := r.Peek(1); err != nil {
+			return "", err
+		}
+		part, _ := r.Peek(r.Buffered())
+		if i := bytes.IndexByte(part, '\n'); i >= 0 {
+			part = part[:i+1]
+		}
+		line = append(line, part...)
+		r.Discard(len(part))
+		if limit := c.server.MaxLineLength; limit > 0 && len(line) > limit {
+			// The rest of the line must not be taken for a command.
+			c.lineErr = ErrTooLongLine
+			return "", c.lineErr
+		}
+	}
+	return string(bytes.TrimSuffix(line[:len(line)-1], []byte("\r"))), nil
 }
 
 func (c *Conn) reset() {
@@ -1346,9 +1368,6 @@ func (c *Conn) reset() {
 	}
 	c.bdatStatus = nil
 	c.bytesReceived = 0
-
-	// BDAT disables the line limit while reading a chunk, the transaction is over now.
-	c.lineLimitReader.LineLimit = c.server.MaxLineLength
 
 	if c.session != nil {
 		c.session.Reset()

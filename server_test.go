@@ -875,6 +875,28 @@ func TestServer_tooLongLine(t *testing.T) {
 	}
 }
 
+// The outcome of a message that was cancelled must not become that of the next.
+func TestServer_Chunking_nextMessageAfterReset(t *testing.T) {
+	be, s, c, scanner := testServerAuthenticated(t)
+	defer s.Close()
+	defer c.Close()
+
+	const rounds = 50
+	for i := 0; i < rounds; i++ {
+		io.WriteString(c, "MAIL FROM:<root@nsa.gov>\r\nRCPT TO:<root@gchq.gov.uk>\r\nBDAT 5\r\nold\r\nRSET\r\n"+
+			"MAIL FROM:<root@nsa.gov>\r\nRCPT TO:<root@gchq.gov.uk>\r\nBDAT 5 LAST\r\nnew\r\n")
+		for j := 0; j < 7; j++ {
+			scanner.Scan()
+			if !strings.HasPrefix(scanner.Text(), "250 ") {
+				t.Fatalf("got %q", scanner.Text())
+			}
+		}
+	}
+	if len(be.messages) != rounds {
+		t.Fatalf("%d messages, want %d", len(be.messages), rounds)
+	}
+}
+
 func TestServer_anonymousUserError(t *testing.T) {
 	be, s, c, scanner, _ := testServerEhlo(t)
 	defer s.Close()

@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"io"
+	"io/ioutil"
 	"net"
 	"net/textproto"
 	"reflect"
@@ -416,6 +417,44 @@ func TestClient_TooLongLine(t *testing.T) {
 	err = c.Mail("whatever", nil)
 	if err != ErrTooLongLine {
 		t.Fatal("Second MAIL succeeded or returned a different error:", err)
+	}
+}
+
+func TestClient_tooLongReply(t *testing.T) {
+	line := "250-" + strings.Repeat("x", 94) + "\r\n"
+	lines := maxReplyLength / len(line)
+	allowed := strings.Repeat(line, lines-1) + "250 ok\r\n"
+	tooLong := strings.Repeat(line, 2*lines) + "250 ok\r\n"
+	server := strings.NewReader("220 hello world\r\n250 ok\r\n" + strings.Repeat(allowed, 3) + tooLong)
+
+	var fake faker
+	fake.ReadWriter = struct {
+		io.Reader
+		io.Writer
+	}{
+		server,
+		ioutil.Discard,
+	}
+	c := NewClient(fake)
+
+	// The limit is for each reply, not for all of them.
+	for i := 0; i < 3; i++ {
+		if err := c.Noop(); err != nil {
+			t.Fatalf("NOOP %d with a long reply: %v", i, err)
+		}
+	}
+
+	left := server.Len()
+	if err := c.Noop(); err != errTooLongReply {
+		t.Errorf("NOOP with too long a reply: %v, want %v", err, errTooLongReply)
+	}
+	if n := left - server.Len(); n > maxReplyLength {
+		t.Errorf("the client read %d bytes of a reply, want %d at most", n, maxReplyLength)
+	}
+
+	// The rest of that reply has a good end, but it is not for this command.
+	if err := c.Noop(); err != errTooLongReply {
+		t.Errorf("NOOP after too long a reply: %v, want %v", err, errTooLongReply)
 	}
 }
 

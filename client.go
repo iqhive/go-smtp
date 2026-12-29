@@ -26,6 +26,7 @@ type Client struct {
 	// connection later
 	conn       net.Conn
 	text       *textproto.Conn
+	replies    replyLimitReader // what text reads from
 	serverName string
 	lmtp       bool
 	ext        map[string]string // supported extensions
@@ -160,8 +161,9 @@ func (c *Client) setConn(conn net.Conn) {
 		// Doubled maximum line length per RFC 5321 (Section 4.5.3.1.6)
 		LineLimit: 2000,
 	}
+	c.replies = replyLimitReader{r: r}
 
-	r = io.TeeReader(r, clientDebugWriter{c})
+	r = io.TeeReader(&c.replies, clientDebugWriter{c})
 	w = io.MultiWriter(w, clientDebugWriter{c})
 
 	rwc := struct {
@@ -242,6 +244,7 @@ func (c *Client) Hello(localName string) error {
 }
 
 func (c *Client) readResponse(expectCode int) (int, string, error) {
+	c.replies.next()
 	code, msg, err := c.text.ReadResponse(expectCode)
 	if protoErr, ok := err.(*textproto.Error); ok {
 		err = toSMTPErr(protoErr)

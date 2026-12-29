@@ -1080,7 +1080,9 @@ func (c *Conn) handleBdat(arg string) {
 	}()
 
 	chunk := io.LimitReader(c.text.R, int64(size))
-	_, err = io.Copy(c.bdatPipe, chunk)
+	buf := c.server.chunkBuffers.Get().(*[chunkBufferSize]byte)
+	_, err = io.CopyBuffer(c.bdatPipe, chunk, buf[:])
+	c.server.chunkBuffers.Put(buf)
 	if err != nil {
 		// Backend might return an error early using CloseWithError without consuming
 		// the whole chunk.

@@ -1,6 +1,7 @@
 package smtp
 
 import (
+	"bufio"
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
@@ -22,9 +23,16 @@ import (
 // Number of errors we'll tolerate per connection before closing. Defaults to 3.
 const errThreshold = 3
 
+// maxReplyLine is the length of the longest reply line according to RFC 5321
+// section 4.5.3.1.5. A longer one takes more than one write.
+const maxReplyLine = 512
+
 type Conn struct {
-	conn   net.Conn
-	text   *textproto.Conn
+	conn net.Conn
+	text struct {
+		textproto.Reader
+		textproto.Writer
+	}
 	server *Server
 	helo   string
 
@@ -83,7 +91,15 @@ func (c *Conn) init() {
 		}
 	}
 
-	c.text = textproto.NewConn(rwc)
+	if c.text.R != nil {
+		// After STARTTLS. Reset also drops what the client sent along with the
+		// command: it was not protected by TLS.
+		c.text.R.Reset(rwc)
+		c.text.W.Reset(rwc)
+		return
+	}
+	c.text.R = bufio.NewReader(rwc)
+	c.text.W = bufio.NewWriterSize(rwc, maxReplyLine)
 }
 
 // Commands are dispatched to the appropriate handler functions.

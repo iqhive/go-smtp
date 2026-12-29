@@ -1,6 +1,7 @@
 package smtp
 
 import (
+	"bytes"
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
@@ -35,11 +36,11 @@ type Conn struct {
 	locker     sync.Mutex
 	binarymime bool
 
-	lineLimitReader *lineLimitReader
-	bdatPipe        *io.PipeWriter
-	bdatStatus      *statusCollector // used for BDAT on LMTP
-	dataResult      chan error
-	bytesReceived   int64 // counts total size of chunks when BDAT is used
+	lineErr       error // set once a command was too long
+	bdatPipe      *io.PipeWriter
+	bdatStatus    *statusCollector // used for BDAT on LMTP
+	dataResult    chan error
+	bytesReceived int64 // counts total size of chunks when BDAT is used
 
 	fromReceived bool
 	recipients   []string
@@ -57,16 +58,12 @@ func newConn(c net.Conn, s *Server) *Conn {
 }
 
 func (c *Conn) init() {
-	c.lineLimitReader = &lineLimitReader{
-		R:         c.conn,
-		LineLimit: c.server.MaxLineLength,
-	}
 	rwc := struct {
 		io.Reader
 		io.Writer
 		io.Closer
 	}{
-		Reader: c.lineLimitReader,
+		Reader: c.conn,
 		Writer: c.conn,
 		Closer: c.conn,
 	}
@@ -1042,42 +1039,41 @@ func (c *Conn) handleBdat(arg string) {
 		var r *io.PipeReader
 		r, c.bdatPipe = io.Pipe()
 
-		c.dataResult = make(chan error, 1)
+		// The goroutine may outlive the transaction by a moment, so it must not
+		// use the fields of c that belong to the current one.
+		session, status, recipients := c.Session(), c.bdatStatus, c.recipients
+		result := make(chan error, 1)
+		c.dataResult = result
 
 		go func() {
 			defer func() {
 				if err := recover(); err != nil {
-					c.handlePanic(err, c.bdatStatus)
+					c.handlePanic(err, status)
 
-					c.dataResult <- errPanic
+					result <- errPanic
 					r.CloseWithError(errPanic)
 				}
 			}()
 
 			var err error
 			if !c.server.LMTP {
-				err = c.Session().Data(r)
+				err = session.Data(r)
 			} else {
-				lmtpSession, ok := c.Session().(LMTPSession)
+				lmtpSession, ok := session.(LMTPSession)
 				if !ok {
-					err = c.Session().Data(r)
-					for _, rcpt := range c.recipients {
-						c.bdatStatus.SetStatus(rcpt, err)
+					err = session.Data(r)
+					for _, rcpt := range recipients {
+						status.SetStatus(rcpt, err)
 					}
 				} else {
-					err = lmtpSession.LMTPData(r, c.bdatStatus)
+					err = lmtpSession.LMTPData(r, status)
 				}
 			}
 
-			c.dataResult <- err
+			result <- err
 			r.CloseWithError(err)
 		}()
 	}
-
-	c.lineLimitReader.LineLimit = 0
-	defer func() {
-		c.lineLimitReader.LineLimit = c.server.MaxLineLength
-	}()
 
 	chunk := io.LimitReader(c.text.R, int64(size))
 	_, err = io.Copy(c.bdatPipe, chunk)
@@ -1331,7 +1327,37 @@ func (c *Conn) readLine() (string, error) {
 		}
 	}
 
-	return c.text.ReadLine()
+	return c.readCommandLine()
+}
+
+// readCommandLine reads a line of at most MaxLineLength bytes, its end
+// included. The limit is applied here and not to all input, because the lines
+// of a message are bounded by MaxMessageBytes only.
+func (c *Conn) readCommandLine() (string, error) {
+	if c.lineErr != nil {
+		return "", c.lineErr
+	}
+	r := c.text.R
+	var line []byte
+	for !bytes.HasSuffix(line, []byte("\n")) {
+		// Wait for one byte and take what has come with it, so that a line that
+		// is too long is refused even if its end never comes.
+		if _, err := r.Peek(1); err != nil {
+			return "", err
+		}
+		part, _ := r.Peek(r.Buffered())
+		if i := bytes.IndexByte(part, '\n'); i >= 0 {
+			part = part[:i+1]
+		}
+		line = append(line, part...)
+		r.Discard(len(part))
+		if limit := c.server.MaxLineLength; limit > 0 && len(line) > limit {
+			// The rest of the line must not be taken for a command.
+			c.lineErr = ErrTooLongLine
+			return "", c.lineErr
+		}
+	}
+	return string(bytes.TrimSuffix(line[:len(line)-1], []byte("\r"))), nil
 }
 
 func (c *Conn) reset() {

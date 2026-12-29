@@ -908,6 +908,78 @@ func TestServer_tooLongLine(t *testing.T) {
 	}
 }
 
+// Only commands have a limit on their length, also those that arrive together
+// with a message.
+func TestServer_longMessageLine(t *testing.T) {
+	be, s, c, scanner := testServerAuthenticated(t)
+	defer s.Close()
+	defer c.Close()
+
+	expect := func(prefix string) {
+		t.Helper()
+		scanner.Scan()
+		if !strings.HasPrefix(scanner.Text(), prefix) {
+			t.Fatalf("got %.80q, want %s", scanner.Text(), prefix)
+		}
+	}
+	envelope := func() {
+		t.Helper()
+		io.WriteString(c, "MAIL FROM:<root@nsa.gov>\r\n")
+		expect("250 ")
+		io.WriteString(c, "RCPT TO:<root@gchq.gov.uk>\r\n")
+		expect("250 ")
+	}
+	line := strings.Repeat("x", 10*s.MaxLineLength) + "\r\n"
+
+	envelope()
+	io.WriteString(c, "DATA\r\n"+line+".\r\nNOOP\r\n")
+	expect("354 ")
+	expect("250 ")
+	expect("250 ")
+
+	envelope()
+	fmt.Fprintf(c, "BDAT %d\r\n%s", len(line), line)
+	expect("250 ")
+	fmt.Fprintf(c, "BDAT %d LAST\r\n%sNOOP\r\n", len(line), line)
+	expect("250 ")
+	expect("250 ")
+
+	if len(be.messages) != 2 || string(be.messages[0].Data) != line || string(be.messages[1].Data) != line+line {
+		t.Fatal("the messages are not what was sent")
+	}
+
+	envelope()
+	io.WriteString(c, "DATA\r\n"+line+".\r\nNOOP "+line)
+	expect("354 ")
+	expect("250 ")
+	expect("500 5.4.0 ")
+	if scanner.Scan() {
+		t.Fatalf("the connection goes on: %q", scanner.Text())
+	}
+}
+
+// The outcome of a message that was cancelled must not become that of the next.
+func TestServer_Chunking_nextMessageAfterReset(t *testing.T) {
+	be, s, c, scanner := testServerAuthenticated(t)
+	defer s.Close()
+	defer c.Close()
+
+	const rounds = 50
+	for i := 0; i < rounds; i++ {
+		io.WriteString(c, "MAIL FROM:<root@nsa.gov>\r\nRCPT TO:<root@gchq.gov.uk>\r\nBDAT 5\r\nold\r\nRSET\r\n"+
+			"MAIL FROM:<root@nsa.gov>\r\nRCPT TO:<root@gchq.gov.uk>\r\nBDAT 5 LAST\r\nnew\r\n")
+		for j := 0; j < 7; j++ {
+			scanner.Scan()
+			if !strings.HasPrefix(scanner.Text(), "250 ") {
+				t.Fatalf("got %q", scanner.Text())
+			}
+		}
+	}
+	if len(be.messages) != rounds {
+		t.Fatalf("%d messages, want %d", len(be.messages), rounds)
+	}
+}
+
 func TestServer_anonymousUserError(t *testing.T) {
 	be, s, c, scanner, _ := testServerEhlo(t)
 	defer s.Close()

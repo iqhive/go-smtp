@@ -50,6 +50,7 @@ var ErrDataTooLarge = &SMTPError{
 type dataReader struct {
 	r     *bufio.Reader
 	state int
+	other io.Reader // reads from r instead, if not nil
 
 	limited bool
 	n       int64 // Maximum bytes remaining
@@ -58,6 +59,9 @@ type dataReader struct {
 func newDataReader(c *Conn) *dataReader {
 	dr := &dataReader{
 		r: c.text.R,
+	}
+	if session, ok := c.Session().(DataReaderSession); ok {
+		dr.other = session.DataReader(dr.r)
 	}
 
 	if c.server.MaxMessageBytes > 0 {
@@ -76,6 +80,14 @@ func (r *dataReader) Read(b []byte) (n int, err error) {
 		if int64(len(b)) > r.n {
 			b = b[0:r.n]
 		}
+	}
+
+	if r.other != nil {
+		n, err = r.other.Read(b)
+		if r.limited {
+			r.n -= int64(n)
+		}
+		return n, err
 	}
 
 	// Code below is taken from net/textproto with only one modification to

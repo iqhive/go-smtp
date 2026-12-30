@@ -1,6 +1,7 @@
 package smtp
 
 import (
+	"bufio"
 	"io"
 
 	"github.com/emersion/go-sasl"
@@ -84,6 +85,28 @@ type LMTPSession interface {
 	// Return value of LMTPData itself is used as a status for
 	// recipients that got no status set before using StatusCollector.
 	LMTPData(r io.Reader, status StatusCollector) error
+}
+
+// DataReaderSession is an add-on interface for Session. It lets the session read
+// the message of a DATA command in its own way, for example to also accept
+// another end of the message than <CR><LF>.<CR><LF>.
+type DataReaderSession interface {
+	Session
+
+	// DataReader is called for each DATA command, before Data or LMTPData. They
+	// get the returned reader instead of the one of the server. If it is nil,
+	// they get the one of the server.
+	//
+	// r has all that the client sends after the command: the message with its
+	// doubled dots, the end of the message, and the next commands. The returned
+	// reader must remove the additional dots, return io.EOF at the end of the
+	// message, also when it is called again, and leave all that comes after it
+	// in r. If the connection ends before the message, it must return
+	// io.ErrUnexpectedEOF and not io.EOF.
+	//
+	// The server applies Server.MaxMessageBytes to the returned reader. It reads
+	// what Data or LMTPData has left of the message.
+	DataReader(r *bufio.Reader) io.Reader
 }
 
 // StatusCollector allows a backend to provide per-recipient status

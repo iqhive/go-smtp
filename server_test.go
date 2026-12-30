@@ -1493,6 +1493,120 @@ func TestServer_Chunking_tooLongMessage(t *testing.T) {
 	}
 }
 
+// dataSession records what Data gets from its reader, and when the session is
+// reset.
+type dataSession struct {
+	*session
+	calls chan string
+	panic bool
+}
+
+func (s *dataSession) Data(r io.Reader) error {
+	n, err := io.Copy(ioutil.Discard, r)
+	time.Sleep(10 * time.Millisecond) // let a Reset that does not wait go first
+	s.calls <- fmt.Sprintf("Data: %d bytes, %v", n, err)
+	if s.panic {
+		panic("Everything is on fire!")
+	}
+	return err
+}
+
+func (s *dataSession) Reset() {
+	s.calls <- "Reset"
+}
+
+func expectCall(t *testing.T, calls <-chan string, want string) {
+	t.Helper()
+	select {
+	case got := <-calls:
+		if got != want {
+			t.Fatalf("got call %q, want %q", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("got no call, want %q", want)
+	}
+}
+
+// testServerDataSession starts a server that takes messages of up to 50 bytes
+// into a dataSession, and returns a function that sends the MAIL and RCPT
+// commands and then the chunks, and returns the answer to the last one.
+func testServerDataSession(t *testing.T, panicInData bool) (c net.Conn, calls chan string, send func(chunks ...string) string) {
+	calls = make(chan string, 10)
+	_, s, c, scanner, _ := testServerEhlo(t, func(s *smtp.Server) {
+		be := s.Backend.(*backend)
+		s.MaxMessageBytes = 50
+		s.ErrorLog = log.New(ioutil.Discard, "", 0)
+		s.Backend = smtp.BackendFunc(func(*smtp.Conn) (smtp.Session, error) {
+			return &dataSession{&session{backend: be, anonymous: true}, calls, panicInData}, nil
+		})
+	})
+	t.Cleanup(func() {
+		c.Close()
+		s.Close()
+	})
+	return c, calls, func(chunks ...string) string {
+		for _, cmd := range []string{"MAIL FROM:<root@nsa.gov>", "RCPT TO:<root@gchq.gov.uk>"} {
+			io.WriteString(c, cmd+"\r\n")
+			scanner.Scan()
+			if !strings.HasPrefix(scanner.Text(), "250 ") {
+				t.Fatalf("%s: %s", cmd, scanner.Text())
+			}
+		}
+		for _, chunk := range chunks {
+			var size int
+			fmt.Sscanf(chunk, "%d", &size)
+			io.WriteString(c, "BDAT "+chunk+"\r\n"+strings.Repeat("x", size))
+			scanner.Scan()
+		}
+		return scanner.Text()
+	}
+}
+
+// As with DATA, the backend learns from its reader that the message is too
+// large, and is done with it before the session is reset.
+func TestServer_Chunking_tooLongMessageInData(t *testing.T) {
+	const tooLarge = "552 5.3.4 Max message size exceeded"
+	for _, tc := range []struct {
+		name   string
+		chunks []string
+		bytes  int
+	}{
+		{"first chunk", []string{"51"}, 0},
+		{"only chunk", []string{"51 LAST"}, 0},
+		{"later chunk", []string{"30", "20", "1"}, 50},
+		{"last chunk", []string{"30", "21 LAST"}, 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, calls, send := testServerDataSession(t, false)
+
+			if answer := send(tc.chunks...); answer != tooLarge {
+				t.Fatalf("got answer %q, want %q", answer, tooLarge)
+			}
+			expectCall(t, calls, fmt.Sprintf("Data: %d bytes, %v", tc.bytes, smtp.ErrDataTooLarge))
+			expectCall(t, calls, "Reset")
+
+			// The connection is still good for the next message.
+			if answer := send("30", "20 LAST"); !strings.HasPrefix(answer, "250 ") {
+				t.Fatal("Invalid BDAT response:", answer)
+			}
+			expectCall(t, calls, "Data: 50 bytes, <nil>")
+		})
+	}
+}
+
+func TestServer_Chunking_tooLongMessagePanic(t *testing.T) {
+	c, _, send := testServerDataSession(t, true)
+
+	if answer := send("51 LAST"); !strings.HasPrefix(answer, "552 ") {
+		t.Fatal("Invalid BDAT response:", answer)
+	}
+	// As after any other panic of the backend, the connection is closed.
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatal("Expected the connection to be closed, got:", err)
+	}
+}
+
 func TestServer_Chunking_lineLimitRestoredAfterReset(t *testing.T) {
 	_, s, c, scanner := testServerAuthenticated(t)
 	defer s.Close()

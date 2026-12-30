@@ -371,6 +371,9 @@ func (c *Conn) handleMail(arg string) {
 			}
 
 			if c.server.MaxMessageBytes > 0 && int64(size) > c.server.MaxMessageBytes {
+				if sizeSession, ok := c.Session().(MailSizeSession); ok {
+					sizeSession.MailTooLarge(from, int64(size))
+				}
 				c.writeResponse(552, EnhancedCode{5, 3, 4}, "Max message size exceeded")
 				return
 			}

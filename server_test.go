@@ -556,6 +556,82 @@ func TestServerTooBig(t *testing.T) {
 	}
 }
 
+// sizeSession is a session that also implements smtp.MailSizeSession.
+type sizeSession struct {
+	*session
+	calls chan string
+}
+
+var _ smtp.MailSizeSession = (*sizeSession)(nil)
+
+func (s *sizeSession) Mail(from string, opts *smtp.MailOptions) error {
+	s.calls <- fmt.Sprintf("Mail(%q) SIZE=%d", from, opts.Size)
+	return s.session.Mail(from, opts)
+}
+
+func (s *sizeSession) MailTooLarge(from string, size int64) {
+	s.calls <- fmt.Sprintf("MailTooLarge(%q, %d)", from, size)
+}
+
+func TestServerMailTooLarge(t *testing.T) {
+	calls := make(chan string, 10)
+	_, s, c, scanner, _ := testServerEhlo(t, func(s *smtp.Server) {
+		be := s.Backend.(*backend)
+		s.MaxMessageBytes = 100
+		s.Backend = smtp.BackendFunc(func(*smtp.Conn) (smtp.Session, error) {
+			return &sizeSession{&session{backend: be, anonymous: true}, calls}, nil
+		})
+	})
+	defer s.Close()
+	defer c.Close()
+
+	const (
+		accepted = "250 2.0.0 Roger, accepting mail from "
+		tooLarge = "552 5.3.4 Max message size exceeded"
+	)
+	for _, tc := range []struct {
+		args, answer, call string
+	}{
+		{"<root@nsa.gov> SIZE=101", tooLarge, `MailTooLarge("root@nsa.gov", 101)`},
+		{"<> SIZE=4294967295", tooLarge, `MailTooLarge("", 4294967295)`},
+		{"<root@nsa.gov> SIZE=100", accepted + "<root@nsa.gov>", `Mail("root@nsa.gov") SIZE=100`},
+		{"<root@nsa.gov>", accepted + "<root@nsa.gov>", `Mail("root@nsa.gov") SIZE=0`},
+	} {
+		io.WriteString(c, "MAIL FROM:"+tc.args+"\r\n")
+		scanner.Scan()
+		if scanner.Text() != tc.answer {
+			t.Errorf("MAIL FROM:%s: got answer %q, want %q", tc.args, scanner.Text(), tc.answer)
+		}
+		// The session is called before the client gets its answer.
+		var got []string
+		for len(calls) > 0 {
+			got = append(got, <-calls)
+		}
+		if len(got) != 1 || got[0] != tc.call {
+			t.Errorf("MAIL FROM:%s: got calls %q, want only %q", tc.args, got, tc.call)
+		}
+	}
+}
+
+// A session does not have to implement smtp.MailSizeSession.
+func TestServerMailTooLarge_notImplemented(t *testing.T) {
+	_, s, c, scanner, _ := testServerEhlo(t, func(s *smtp.Server) { s.MaxMessageBytes = 100 })
+	defer s.Close()
+	defer c.Close()
+
+	io.WriteString(c, "MAIL FROM:<root@nsa.gov> SIZE=101\r\n")
+	scanner.Scan()
+	if want := "552 5.3.4 Max message size exceeded"; scanner.Text() != want {
+		t.Fatalf("got answer %q, want %q", scanner.Text(), want)
+	}
+
+	io.WriteString(c, "MAIL FROM:<root@nsa.gov> SIZE=100\r\n")
+	scanner.Scan()
+	if !strings.HasPrefix(scanner.Text(), "250 ") {
+		t.Fatal("Invalid MAIL response:", scanner.Text())
+	}
+}
+
 func TestServerEmptyTo(t *testing.T) {
 	_, s, c, scanner := testServerAuthenticated(t)
 	defer s.Close()

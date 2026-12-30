@@ -100,3 +100,14 @@ type AuthSession interface {
 	AuthMechanisms() []string
 	Auth(mech string) (sasl.Server, error)
 }
+
+// MailSizeSession is an add-on interface for Session. It is told about mail
+// that the server refuses because the client announced a size above
+// Server.MaxMessageBytes for it.
+type MailSizeSession interface {
+	Session
+
+	// MailTooLarge is called in place of Mail, right before the server answers
+	// that the message is too large.
+	MailTooLarge(from string, size int64)
+}

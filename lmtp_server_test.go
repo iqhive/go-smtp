@@ -86,6 +86,39 @@ func TestServer_LMTP(t *testing.T) {
 	}
 }
 
+type lmtpDataReaderSession struct {
+	*lmtpSession
+}
+
+func (s *lmtpDataReaderSession) DataReader(r *bufio.Reader) io.Reader {
+	return &lineReader{r: r}
+}
+
+func TestServer_LMTP_DataReader(t *testing.T) {
+	var be *backend
+	_, s, c, scanner := testServerGreetedLMTP(t, func(s *smtp.Server) {
+		s.LMTP = true
+		be = s.Backend.(*backend)
+		s.Backend = smtp.BackendFunc(func(*smtp.Conn) (smtp.Session, error) {
+			return &lmtpDataReaderSession{&lmtpSession{&session{backend: be, anonymous: true}}}, nil
+		})
+	})
+	defer s.Close()
+	defer c.Close()
+
+	sendDeliveryCmdsLMTP(t, scanner, c)
+	io.WriteString(c, "END\r\nNOOP\r\n")
+	for i := 0; i < 3; i++ {
+		scanner.Scan()
+		if !strings.HasPrefix(scanner.Text(), "250 ") {
+			t.Fatal("Invalid response:", scanner.Text())
+		}
+	}
+	if got := be.texts(); len(got) != 1 || got[0] != "HEY <3\r\n.\r\n" {
+		t.Errorf("got messages %q", got)
+	}
+}
+
 func TestServer_LMTP_tooLongMessage(t *testing.T) {
 	be, s, c, scanner := testServerGreetedLMTP(t, func(s *smtp.Server) {
 		s.LMTP = true

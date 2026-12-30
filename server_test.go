@@ -973,6 +973,143 @@ func TestServer_smtpSmuggling(t *testing.T) {
 	}
 }
 
+// lineReader reads a message that ends with the line END, and changes its
+// letters to capitals.
+type lineReader struct {
+	r    *bufio.Reader
+	line string
+	err  error
+}
+
+func (l *lineReader) Read(b []byte) (int, error) {
+	if l.line == "" && l.err == nil {
+		l.line, l.err = l.r.ReadString('\n')
+		if l.line == "END\r\n" {
+			l.line, l.err = "", io.EOF
+		}
+	}
+	if l.line == "" {
+		return 0, l.err
+	}
+	n := copy(b, strings.ToUpper(l.line))
+	l.line = l.line[n:]
+	return n, nil
+}
+
+func (be *backend) texts() []string {
+	var texts []string
+	for _, msg := range be.anonmsgs {
+		texts = append(texts, string(msg.Data))
+	}
+	return texts
+}
+
+type dataReaderSession struct {
+	*session
+	calls *int
+	own   bool
+}
+
+func (s *dataReaderSession) DataReader(r *bufio.Reader) io.Reader {
+	*s.calls++
+	if s.own {
+		return nil
+	}
+	return &lineReader{r: r}
+}
+
+func testServerDataReader(t *testing.T, own bool, fn ...serverConfigureFunc) (be *backend, calls *int, send func(s string) string) {
+	calls = new(int)
+	fn = append(fn, func(s *smtp.Server) {
+		be = s.Backend.(*backend)
+		s.Backend = smtp.BackendFunc(func(*smtp.Conn) (smtp.Session, error) {
+			return &dataReaderSession{&session{backend: be, anonymous: true}, calls, own}, nil
+		})
+	})
+	_, s, c, scanner, _ := testServerEhlo(t, fn...)
+	t.Cleanup(func() {
+		c.Close()
+		s.Close()
+	})
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	return be, calls, func(s string) string {
+		io.WriteString(c, s)
+		scanner.Scan()
+		return scanner.Text()
+	}
+}
+
+// expectAnswers sends commands or messages one after the other, and compares
+// the start of each answer.
+func expectAnswers(t *testing.T, send func(string) string, pairs ...string) {
+	t.Helper()
+	for i := 0; i < len(pairs); i += 2 {
+		if answer := send(pairs[i]); !strings.HasPrefix(answer, pairs[i+1]) {
+			t.Fatalf("%.40q was answered with %q, want %q", pairs[i], answer, pairs[i+1])
+		}
+	}
+}
+
+func TestServer_DataReader(t *testing.T) {
+	const envelope = "MAIL FROM:<root@nsa.gov>\r\n"
+	const rcpt = "RCPT TO:<root@gchq.gov.uk>\r\n"
+	for _, tc := range []struct {
+		name    string
+		own     bool
+		dataErr error
+		message string
+		answer  string
+		want    string
+	}{
+		{"reader of the session", false, nil, "Hey\r\n.\r\n..\r\nEND\r\n", "250 ", "HEY\r\n.\r\n..\r\n"},
+		{"empty message", false, nil, "END\r\n", "250 ", ""},
+		{"Data leaves the message unread", false, errors.New("no"), "Hey\r\nQUIT\r\nEND\r\n", "554 ", ""},
+		{"nil keeps the reader of the server", true, nil, "Hey\r\nEND\r\n..\r\n.\r\n", "250 ", "Hey\r\nEND\r\n.\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be, calls, send := testServerDataReader(t, tc.own)
+			be.dataErr = tc.dataErr
+			// The client doesn't wait for the answer before the next command, so
+			// the reader of the session must leave that where it is.
+			expectAnswers(t, send, envelope, "250 ", rcpt, "250 ", "DATA\r\n", "354 ",
+				tc.message+"NOOP\r\n", tc.answer, "", "250 2.0.0 I have successfully done nothing",
+				envelope, "250 ", rcpt, "250 ", "DATA\r\n", "354 ", tc.message, tc.answer)
+			if *calls != 2 {
+				t.Errorf("DataReader was called %d times, want 2", *calls)
+			}
+			if tc.dataErr != nil {
+				return
+			}
+			if got := be.texts(); len(got) != 2 || got[0] != tc.want || got[1] != tc.want {
+				t.Errorf("got messages %q, want %q twice", got, tc.want)
+			}
+		})
+	}
+}
+
+// The size limit is the same as for the reader of the server.
+func TestServer_DataReader_tooLongMessage(t *testing.T) {
+	text := strings.Repeat(strings.Repeat("x", 98)+"\r\n", 50)
+	for _, own := range []bool{true, false} {
+		end := map[bool]string{true: ".\r\n", false: "END\r\n"}[own]
+		_, _, send := testServerDataReader(t, own, func(s *smtp.Server) { s.MaxMessageBytes = 50 })
+		for size, answer := range map[int]string{49: "250 ", 50: "552 5.3.4 ", 51: "552 5.3.4 ", 5000: "552 5.3.4 "} {
+			expectAnswers(t, send, "MAIL FROM:<root@nsa.gov>\r\n", "250 ", "RCPT TO:<root@gchq.gov.uk>\r\n", "250 ", "DATA\r\n", "354 ",
+				text[len(text)-size:]+end, answer, "NOOP\r\n", "250 ")
+		}
+	}
+}
+
+// The data of BDAT has no end to look for.
+func TestServer_DataReader_Chunking(t *testing.T) {
+	be, calls, send := testServerDataReader(t, false)
+	expectAnswers(t, send, "MAIL FROM:<root@nsa.gov>\r\n", "250 ", "RCPT TO:<root@gchq.gov.uk>\r\n", "250 ",
+		"BDAT 8\r\nhey\r\nEND", "250 ", "BDAT 2 LAST\r\n\r\n", "250 ")
+	if got := be.texts(); *calls != 0 || len(got) != 1 || got[0] != "hey\r\nEND\r\n" {
+		t.Errorf("got %d calls and messages %q", *calls, got)
+	}
+}
+
 func TestServer_tooLongLine(t *testing.T) {
 	_, s, c, scanner := testServerAuthenticated(t)
 	defer s.Close()
